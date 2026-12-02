@@ -1,0 +1,400 @@
+name: Extraire les routes (IPA / APK) + detecter ce qui a change
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "NOUVELLE version : lien direct IPA/APK (Dropbox, MediaFire...)"
+        required: false
+        default: ""
+      release_tag:
+        description: "NOUVELLE version : tag d'une Release de ce depot (a la place du lien)"
+        required: false
+        default: ""
+      old_ipa_url:
+        description: "ANCIENNE version (optionnel) : lien IPA/APK pour comparer et voir ce qui a change"
+        required: false
+        default: ""
+      old_release_tag:
+        description: "ANCIENNE version (optionnel) : tag de Release"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer l'IPA / APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NEW_URL: ${{ inputs.ipa_url }}
+          NEW_TAG: ${{ inputs.release_tag }}
+          OLD_URL: ${{ inputs.old_ipa_url }}
+          OLD_TAG: ${{ inputs.old_release_tag }}
+        run: |
+          fetch() {
+            URL="$1"; TAG="$2"; OUT="$3"
+            if [ -n "$TAG" ]; then
+              rm -rf "dl_$OUT"; mkdir "dl_$OUT"
+              gh release download "$TAG" --repo "$REPO" --pattern '*.ipa' --pattern '*.apk' --dir "dl_$OUT"
+              F=$(ls dl_$OUT/* | head -1); mv "$F" "$OUT"
+            else
+              case "$URL" in
+                *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+                *mediafire.com/*)
+                  echo "MediaFire detecte : recherche du lien direct"
+                  curl -sL -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36" "$URL" -o page.html
+                  D=$(grep -oE 'data-scrambled-url="[^"]+"' page.html | head -1 | sed -E 's/.*="([^"]+)"/\1/' | base64 -d 2>/dev/null || true)
+                  [ -z "$D" ] && D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"'"'"' <>]+' page.html | head -1)
+                  if [ -z "$D" ]; then echo "Lien MediaFire non resolu. Utilise une Release GitHub ou Dropbox."; head -c 400 page.html; echo; exit 1; fi
+                  URL="$D" ;;
+              esac
+              echo "Telechargement ($OUT) depuis : ${URL%%\?*}"
+              curl -L --fail -A "Mozilla/5.0" -o "$OUT" "$URL"
+            fi
+            ls -la "$OUT"
+            if [ "$(head -c 2 "$OUT")" != "PK" ]; then echo "ERREUR : $OUT n'est pas un IPA/APK (pas un zip)."; exit 1; fi
+          }
+          if [ -z "$NEW_URL" ] && [ -z "$NEW_TAG" ]; then echo "Renseigne ipa_url ou release_tag"; exit 1; fi
+          fetch "$NEW_URL" "$NEW_TAG" game_new.bin
+          if [ -n "$OLD_URL" ] || [ -n "$OLD_TAG" ]; then fetch "$OLD_URL" "$OLD_TAG" game_old.bin; fi
+      - name: Extraire les routes et comparer
+        run: |
+          pip install UnityPy
+          cat > extract_routes.py <<'PYEOF'
+          import zipfile, os, re, sys, json, hashlib, gzip, io, time
+
+          OUT = 'out'
+          ROUTE_RE = re.compile(r'route', re.I)
+          UNITY_RE = re.compile(r'(^|/)Data/(data\.unity3d|resources\.assets|globalgamemanagers(\.assets)?|sharedassets\d+\.assets|level\d+)$')
+          MAX_LIST = 60
+
+
+          def die(msg):
+              sys.exit('ERREUR extraction : ' + msg)
+
+
+          def sha(b):
+              return hashlib.sha1(b).hexdigest()
+
+
+          def norm(n):
+              return re.sub(r'^Payload/[^/]+\.app/', '', n)
+
+
+          def deref(pp):
+              for nm in ('deref', 'get_obj'):
+                  f = getattr(pp, nm, None)
+                  if f:
+                      try:
+                          r = f()
+                          if r is not None:
+                              return r
+                      except Exception:
+                          pass
+              return None
+
+
+          def comps_of(go):
+              comps = getattr(go, 'm_Components', None)
+              if comps is None:
+                  comps = getattr(go, 'm_Component', [])
+              out = []
+              for c in comps:
+                  o = deref(getattr(c, 'component', c))
+                  if o is not None:
+                      out.append(o)
+              return out
+
+
+          def script_name(mb):
+              try:
+                  m = mb.read()
+                  s = deref(m.m_Script)
+                  if s is not None:
+                      sr = s.read()
+                      return getattr(sr, 'm_ClassName', None) or getattr(sr, 'm_Name', None)
+              except Exception:
+                  pass
+              return None
+
+
+          def dump_go(o, hexroot, visited, depth=0):
+              node = {'path_id': o.path_id, 'name': '?', 'components': [], 'children': []}
+              if o.path_id in visited or depth > 15:
+                  node['note'] = 'cycle ou profondeur max'
+                  return node
+              visited.add(o.path_id)
+              try:
+                  go = o.read()
+                  node['name'] = go.m_Name
+                  tr = None
+                  for c in comps_of(go):
+                      t = c.type.name
+                      e = {'path_id': c.path_id, 'type': t}
+                      try:
+                          raw = c.get_raw_data()
+                          e['size'] = len(raw)
+                          e['sha1'] = sha(raw)
+                          if t == 'MonoBehaviour' and hexroot:
+                              e['hex'] = raw.hex()
+                      except Exception as ex:
+                          e['error'] = repr(ex)
+                      if t == 'MonoBehaviour' and hexroot:
+                          e['script'] = script_name(c)
+                      node['components'].append(e)
+                      if t in ('Transform', 'RectTransform') and tr is None:
+                          tr = c
+                  if tr is not None:
+                      for ch in tr.read().m_Children:
+                          cto = deref(ch)
+                          if cto is None:
+                              continue
+                          cgo = deref(cto.read().m_GameObject)
+                          if cgo is None:
+                              continue
+                          node['children'].append(dump_go(cgo, False, visited, depth + 1))
+              except Exception as ex:
+                  node['error'] = repr(ex)
+              return node
+
+
+          def all_pids(node, acc=None):
+              acc = set() if acc is None else acc
+              acc.add(node['path_id'])
+              for c in node['children']:
+                  all_pids(c, acc)
+              return acc
+
+
+          def flatten(node, prefix='', out=None):
+              out = {} if out is None else out
+              key = prefix + node['name']
+              out[key] = [[c['type'], c.get('sha1', '?')] for c in node['components']]
+              seen = {}
+              for ch in node['children']:
+                  k = seen.get(ch['name'], 0)
+                  seen[ch['name']] = k + 1
+                  seg = ch['name'] if k == 0 else '%s#%d' % (ch['name'], k + 1)
+                  flatten_child(ch, key + '/', seg, out)
+              return out
+
+
+          def flatten_child(node, prefix, seg, out):
+              key = prefix + seg
+              out[key] = [[c['type'], c.get('sha1', '?')] for c in node['components']]
+              seen = {}
+              for ch in node['children']:
+                  k = seen.get(ch['name'], 0)
+                  seen[ch['name']] = k + 1
+                  s = ch['name'] if k == 0 else '%s#%d' % (ch['name'], k + 1)
+                  flatten_child(ch, key + '/', s, out)
+
+
+          def tree_text(node, d=0, lines=None):
+              lines = [] if lines is None else lines
+              lines.append('%s- %s [%d] {%s}' % ('  ' * d, node['name'], node['path_id'], ','.join(c['type'] for c in node['components'])))
+              for c in node['children']:
+                  tree_text(c, d + 1, lines)
+              return lines
+
+
+          def analyze(archive, label):
+              import UnityPy
+              res = {'label': label, 'zip': {}, 'objects': {}, 'routes': [], 'readers': {}, 'unity_files': []}
+              z = zipfile.ZipFile(archive)
+              for i in z.infolist():
+                  if not i.is_dir():
+                      res['zip'][norm(i.filename)] = [i.CRC, i.file_size]
+              members = [n for n in z.namelist() if UNITY_RE.search(n)]
+              if not members:
+                  die('aucun fichier Unity (Data/data.unity3d, resources.assets...) dans ' + archive)
+              print('[%s] fichiers Unity trouves :' % label)
+              for m in members:
+                  print('   ', m)
+                  res['unity_files'].append(m)
+                  z.extract(m, os.path.join('x', label))
+              for m in members:
+                  p = os.path.join('x', label, m)
+                  try:
+                      env = UnityPy.load(p)
+                  except Exception as ex:
+                      print('  ! %s illisible (%r)' % (m, ex))
+                      continue
+                  sfs = [a for a in (getattr(env, 'assets', None) or []) if hasattr(a, 'objects')]
+                  for sf in sfs:
+                      skey = '%s:%s' % (os.path.basename(m), getattr(sf, 'name', '') or '?')
+                      print('  [%s] %s : %d objets' % (label, skey, len(sf.objects)))
+                      idx = {}
+                      for pid, o in sf.objects.items():
+                          try:
+                              raw = o.get_raw_data()
+                              idx[str(pid)] = [o.type.name, sha(raw), len(raw)]
+                          except Exception:
+                              idx[str(pid)] = [o.type.name, 'ERR', 0]
+                      res['objects'][skey] = idx
+                      res['readers'][skey] = sf.objects
+                      # --- objets de routes ---
+                      found = []
+                      for pid, o in sf.objects.items():
+                          if o.type.name != 'GameObject':
+                              continue
+                          try:
+                              nm = o.peek_name()
+                          except Exception:
+                              continue
+                          if nm and ROUTE_RE.search(nm):
+                              found.append((pid, nm, o))
+                      nodes = []
+                      for pid, nm, o in found:
+                          nodes.append(dump_go(o, True, set()))
+                      desc = {}
+                      for n in nodes:
+                          desc[n['path_id']] = all_pids(n) - {n['path_id']}
+                      nested = set()
+                      for v in desc.values():
+                          nested |= v
+                      tops = [n for n in nodes if n['path_id'] not in nested]
+                      for n in tops:
+                          n['file'] = skey
+                      res['routes'].extend(tops)
+                      print('  [%s] %s : %d objets "route" (%d racines)' % (label, skey, len(found), len(tops)))
+              if not res['routes']:
+                  print('[%s] ATTENTION : aucun GameObject contenant "route" trouve.' % label)
+              return res
+
+
+          def name_of(res, skey, pid):
+              try:
+                  o = res['readers'][skey].get(int(pid))
+                  return o.peek_name() or ''
+              except Exception:
+                  return ''
+
+
+          def diff_report(new, old, W):
+              W('# Comparaison  ANCIENNE -> NOUVELLE')
+              W('')
+              W('## 1) Fichiers de l\'archive (CRC different)')
+              zn, zo = new['zip'], old['zip']
+              added = sorted(k for k in zn if k not in zo)
+              removed = sorted(k for k in zo if k not in zn)
+              changed = sorted((k for k in zn if k in zo and zn[k][0] != zo[k][0]), key=lambda k: -abs(zn[k][1] - zo[k][1]))
+              W('- modifies : %d | ajoutes : %d | supprimes : %d' % (len(changed), len(added), len(removed)))
+              for k in changed[:MAX_LIST]:
+                  W('  - MODIFIE `%s` (%d -> %d octets)' % (k, zo[k][1], zn[k][1]))
+              for k in added[:MAX_LIST]:
+                  W('  - AJOUTE `%s` (%d octets)' % (k, zn[k][1]))
+              for k in removed[:MAX_LIST]:
+                  W('  - SUPPRIME `%s`' % k)
+              if len(changed) > MAX_LIST:
+                  W('  - ... (%d de plus dans le JSON)' % (len(changed) - MAX_LIST))
+              W('')
+              W('## 2) Objets Unity modifies (par fichier interne)')
+              W('_Si les pathIDs ont ete renumerotes entre les 2 versions, presque tout apparait "modifie"._')
+              for skey, nidx in new['objects'].items():
+                  oidx = old['objects'].get(skey)
+                  if oidx is None:
+                      W('- `%s` : fichier interne NOUVEAU (%d objets)' % (skey, len(nidx)))
+                      continue
+                  a = [p for p in nidx if p not in oidx]
+                  r = [p for p in oidx if p not in nidx]
+                  c = [p for p in nidx if p in oidx and nidx[p][1] != oidx[p][1]]
+                  W('- `%s` : %d modifies, %d ajoutes, %d supprimes (sur %d)' % (skey, len(c), len(a), len(r), len(nidx)))
+                  types = {}
+                  for p in c:
+                      types[nidx[p][0]] = types.get(nidx[p][0], 0) + 1
+                  if types:
+                      W('  - types modifies : ' + ', '.join('%s=%d' % kv for kv in sorted(types.items(), key=lambda kv: -kv[1])[:12]))
+                  shown = 0
+                  for p in c:
+                      if nidx[p][0] in ('GameObject', 'MonoBehaviour') and shown < MAX_LIST:
+                          W('  - MODIFIE %s pathID %s %s' % (nidx[p][0], p, name_of(new, skey, p)))
+                          shown += 1
+              W('')
+              W('## 3) Routes (DefaultRoute / RouteChunk / RouteSection...) : ce qui a change')
+              rn = {n['name']: n for n in new['routes']}
+              ro = {n['name']: n for n in old['routes']}
+              only_new = sorted(set(rn) - set(ro))
+              only_old = sorted(set(ro) - set(rn))
+              W('- routes seulement dans la NOUVELLE : %d | seulement dans l\'ANCIENNE : %d' % (len(only_new), len(only_old)))
+              for n in only_new[:MAX_LIST]:
+                  W('  - NOUVEAU `%s`' % n)
+              for n in only_old[:MAX_LIST]:
+                  W('  - DISPARU `%s`' % n)
+              touched = 0
+              for name in sorted(set(rn) & set(ro)):
+                  fn, fo = flatten(rn[name]), flatten(ro[name])
+                  add = sorted(set(fn) - set(fo))
+                  rem = sorted(set(fo) - set(fn))
+                  chg = sorted(k for k in fn if k in fo and fn[k] != fo[k])
+                  if not (add or rem or chg):
+                      continue
+                  touched += 1
+                  W('- **%s** (%s) : %d noeuds ajoutes, %d supprimes, %d composants modifies' % (name, rn[name].get('file', '?'), len(add), len(rem), len(chg)))
+                  for k in add[:10]:
+                      W('    - + `%s`' % k)
+                  for k in rem[:10]:
+                      W('    - - `%s`' % k)
+                  for k in chg[:10]:
+                      W('    - ~ `%s`' % k)
+              W('- routes communes modifiees : %d' % touched)
+
+
+          def main():
+              os.makedirs(OUT, exist_ok=True)
+              t0 = time.time()
+              new_f = 'game_new.bin'
+              old_f = 'game_old.bin' if os.path.exists('game_old.bin') else None
+              new = analyze(new_f, 'new')
+              old = analyze(old_f, 'old') if old_f else None
+              for r in [x for x in (new, old) if x]:
+                  lab = r['label']
+                  with open('%s/routes_%s.json' % (OUT, lab), 'w') as f:
+                      json.dump({'unity_files': r['unity_files'], 'routes': r['routes']}, f, indent=1)
+                  lines = []
+                  for n in r['routes']:
+                      lines.append('=== %s  (%s)' % (n['name'], n.get('file')))
+                      for c in n['components']:
+                          lines.append('    * %s pathID=%s size=%s script=%s' % (c['type'], c['path_id'], c.get('size'), c.get('script')))
+                      tree_text(n, 0, lines)
+                      lines.append('')
+                  open('%s/routes_%s_tree.txt' % (OUT, lab), 'w').write('\n'.join(lines))
+                  with gzip.open('%s/objects_%s.json.gz' % (OUT, lab), 'wt') as f:
+                      json.dump({'zip': r['zip'], 'objects': r['objects']}, f)
+              rep = []
+              W = rep.append
+              W('# Extraction des routes')
+              W('')
+              W('Fichiers Unity lus (NOUVELLE) : ' + ', '.join('`%s`' % m for m in new['unity_files']))
+              W('')
+              W('## Routes trouvees dans la NOUVELLE : %d racines' % len(new['routes']))
+              kinds = {}
+              for n in new['routes']:
+                  k = re.split(r'[_\d]', n['name'], 1)[0] or n['name']
+                  kinds.setdefault(k, []).append(n)
+              for k, v in sorted(kinds.items()):
+                  W('- `%s*` : %d objets (ex: %s)' % (k, len(v), ', '.join('`%s`' % x['name'] for x in v[:3])))
+              W('')
+              if old:
+                  diff_report(new, old, W)
+              else:
+                  W('_Pas d\'ancienne version fournie : aucune comparaison. Donne `old_ipa_url` pour savoir quels fichiers ont change._')
+              txt = '\n'.join(rep)
+              open(OUT + '/report.md', 'w').write(txt)
+              print(txt[:30000])
+              print('Termine en %d s. Dossier out/ : routes_*.json (code brut), routes_*_tree.txt (arbres), objects_*.json.gz, report.md' % (time.time() - t0))
+
+
+          if __name__ == '__main__':
+              main()
+          PYEOF
+          python3 extract_routes.py
+          cat out/report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v5
+        if: ${{ always() }}
+        with:
+          name: routes-dump
+          path: out/
