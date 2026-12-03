@@ -1,13 +1,13 @@
-name: Appliquer la route modifiee (bonus_short uniquement)
+name: Appliquer la route modifiee (APK + IPA, signature auto)
 on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "Lien direct de l'IPA a modifier (Dropbox, MediaFire...)"
+        description: "Lien direct de l'IPA ou de l'APK (Dropbox, MediaFire...)"
         required: false
         default: ""
       release_tag:
-        description: "Tag d'une Release de ce depot qui contient l'IPA (a la place du lien)"
+        description: "Tag d'une Release de ce depot qui contient l'IPA/APK (a la place du lien)"
         required: false
         default: ""
       distance:
@@ -52,7 +52,7 @@ jobs:
             if [ "$(head -c 2 "$OUT")" != "PK" ]; then echo "ERREUR : $OUT n'est pas un IPA/APK (pas un zip)."; exit 1; fi
           }
           if [ -z "$NEW_URL" ] && [ -z "$NEW_TAG" ]; then echo "Renseigne ipa_url ou release_tag"; exit 1; fi
-          fetch "$NEW_URL" "$NEW_TAG" game.ipa
+          fetch "$NEW_URL" "$NEW_TAG" game.bin
       - name: Appliquer la route
         env:
           DIST: ${{ inputs.distance }}
@@ -60,38 +60,22 @@ jobs:
           pip install UnityPy
           cat > apply_route_mod.py <<'PYEOF'
           import struct, zipfile, os, re, sys, json
-
           DIST = int(os.environ.get('DIST') or 240)
-
-
+          NEEDLES = [b'DefaultRoute', b'route_section_group_default_special', b'routeChunk_default_bonus_short']
           def die(msg):
               sys.exit('ERREUR : ' + msg + '\nRien n\'est modifie.')
-
-
           def align4(n):
               return (n + 3) & ~3
-
-
           def i32(b, p):
               return struct.unpack_from('<i', b, p)[0]
-
-
           def i64(b, p):
               return struct.unpack_from('<q', b, p)[0]
-
-
           def w_i32(v):
               return struct.pack('<i', v)
-
-
           def w_pptr(pp):
               return struct.pack('<iq', pp[0], pp[1])
-
-
           def w_string(s):
               return w_i32(len(s)) + s + b'\0' * (align4(len(s)) - len(s))
-
-
           # ---------------- DefaultRoute : groupes -> [special] ; distance -> DIST ----------------
           def patch_default_route(b, special_mb_pid, dist):
               b = bytes(b)
@@ -105,8 +89,6 @@ jobs:
               old_dist = i32(b, end + 4)
               new = b[:68] + w_i32(1) + w_pptr((0, special_mb_pid)) + b[end:end + 4] + w_i32(dist) + b[end + 8:]
               return new, groups, old_dist
-
-
           # ---------------- RouteSectionGroup : ne garder qu'une section ----------------
           def patch_group(b, keep_name):
               b = bytes(b)
@@ -133,8 +115,6 @@ jobs:
               for nm, wt, pp in keep:
                   out += [w_string(nm), w_i32(wt), w_pptr(pp)]
               return b''.join(out), [i[0].decode() for i in items]
-
-
           # ---------------- Transform : enfants + parent ----------------
           def parse_transform(b):
               b = bytes(b)
@@ -143,57 +123,81 @@ jobs:
                   raise ValueError('Transform : taille %d incoherente (%d enfants)' % (len(b), n))
               kids = [struct.unpack_from('<iq', b, 56 + 12 * k) for k in range(n)]
               return kids, struct.unpack_from('<iq', b, 56 + 12 * n)
-
-
           def build_transform(b, kids, father):
               b = bytes(b)
               return b[:52] + w_i32(len(kids)) + b''.join(w_pptr(k) for k in kids) + w_pptr(father)
-
-
           def set_father_null(b):
               kids, _ = parse_transform(b)
               return build_transform(b, kids, (0, 0))
-
-
+          # ---------------- Trouver le fichier Unity qui contient les routes ----------------
+          def find_member(z, nset, kind, base):
+              direct, bundle = base + 'resources.assets', base + 'data.unity3d'
+              if kind == 'ipa':
+                  if direct in nset:
+                      return direct, False
+                  if bundle in nset:
+                      return bundle, True
+                  die('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
+              # APK : les objets peuvent etre dans resources.assets ou dans un fichier a nom hashe
+              hits = {}
+              for info in z.infolist():
+                  n = info.filename
+                  if not n.startswith(base) or n.endswith('/'):
+                      continue
+                  rel = n[len(base):]
+                  if '/' in rel or info.file_size < 1024 or info.file_size > 600 * 1024 * 1024:
+                      continue
+                  if rel.endswith(('.so', '.json', '.dat', '.txt', '.xml', '.resS', '.resource', '.unity3d')):
+                      continue
+                  data = z.read(info)
+                  hit = [nd.decode() for nd in NEEDLES if nd in data]
+                  if hit:
+                      hits[n] = hit
+              full = [n for n, h in hits.items() if len(h) == len(NEEDLES)]
+              if len(full) == 1:
+                  return full[0], False
+              if len(full) > 1:
+                  die('plusieurs fichiers contiennent les 3 objets de route : %s' % full)
+              if bundle in nset:
+                  return bundle, True
+              detail = '\n'.join('  %s : %s' % (n, h) for n, h in hits.items()) or '  (aucun fichier ne contient ces noms)'
+              die('les objets de route ne sont pas tous dans un meme fichier (ou introuvables) :\n' + detail)
           # ===================================== PROGRAMME =====================================
           def main():
               import UnityPy
-              z = zipfile.ZipFile('game.ipa')
+              z = zipfile.ZipFile('game.bin')
               names = z.namelist()
+              nset = set(names)
               plist = [n for n in names if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)]
-              if not plist:
-                  die('Info.plist introuvable : ce n\'est pas un IPA ? (pour un APK, il faut re-signer apres)')
-              base = plist[0][:-len('Info.plist')]
-              m_direct, m_bundle = base + 'Data/resources.assets', base + 'Data/data.unity3d'
-              if m_direct in names:
-                  member, in_bundle = m_direct, False
-              elif m_bundle in names:
-                  member, in_bundle = m_bundle, True
+              if plist:
+                  kind, base = 'ipa', plist[0][:-len('Info.plist')] + 'Data/'
+              elif 'AndroidManifest.xml' in nset:
+                  kind, base = 'apk', 'assets/bin/Data/'
               else:
-                  die('ni Data/resources.assets ni Data/data.unity3d dans l\'IPA')
-              print('mode :', 'resources.assets DANS data.unity3d' if in_bundle else 'resources.assets direct')
+                  die('ni Info.plist (IPA) ni AndroidManifest.xml (APK) : fichier non reconnu')
+              print('type de fichier :', kind.upper())
+              member, in_bundle = find_member(z, nset, kind, base)
+              print('fichier Unity :', member, '(dans un bundle)' if in_bundle else '(direct)')
               os.makedirs('tm', exist_ok=True)
               z.extract(member, 'tm')
               path = os.path.join('tm', member)
-
               def pick(env_):
                   cands = [a for a in (getattr(env_, 'assets', None) or []) if hasattr(a, 'objects')]
                   if not in_bundle:
                       return cands[0] if cands else getattr(env_, 'file', None)
                   for a in cands:
-                      if str(getattr(a, 'name', '') or '').endswith('resources.assets'):
+                      nm = str(getattr(a, 'name', '') or '')
+                      if nm.endswith('resources.assets'):
                           return a
                   return None
-
               env = UnityPy.load(path)
               af = pick(env)
               if af is None:
-                  die('resources.assets illisible')
+                  die('fichier Unity illisible')
               bundle = getattr(env, 'file', None)
               objs = af.objects
               n_before = len(objs)
-              print('resources.assets :', n_before, 'objets')
-
+              print('fichier Unity :', n_before, 'objets')
               def deref(pp):
                   for nm in ('deref', 'get_obj'):
                       f = getattr(pp, nm, None)
@@ -205,7 +209,6 @@ jobs:
                           except Exception:
                               pass
                   return None
-
               # --- index des GameObjects par nom ---
               wanted = ['DefaultRoute', 'route_section_group_default_special', 'routeChunk_default_bonus_short']
               by_name = {}
@@ -220,7 +223,6 @@ jobs:
               for nm in wanted:
                   if len(by_name.get(nm, [])) != 1:
                       die('objet "%s" trouve %d fois (1 attendu) : le jeu a change de structure' % (nm, len(by_name.get(nm, []))))
-
               def comps(go_o):
                   go = go_o.read()
                   c = getattr(go, 'm_Components', None)
@@ -233,23 +235,19 @@ jobs:
                           die('composant illisible')
                       res.append(o)
                   return res
-
               def mono(go_o):
                   m = [o for o in comps(go_o) if o.type.name == 'MonoBehaviour']
                   if len(m) != 1:
                       die('%s : %d MonoBehaviour (1 attendu)' % (go_o.peek_name(), len(m)))
                   return m[0]
-
               def transform(go_o):
                   t = [o for o in comps(go_o) if o.type.name in ('Transform', 'RectTransform')]
                   if len(t) != 1:
                       die('%s : pas de Transform unique' % go_o.peek_name())
                   return t[0]
-
               def go_name_of_transform(t_pid):
                   raw = objs[t_pid].get_raw_data()
                   return objs[i64(raw, 4)].peek_name()
-
               def kids_named(t_obj):
                   kids, father = parse_transform(t_obj.get_raw_data())
                   res = []
@@ -258,11 +256,9 @@ jobs:
                           die('enfant externe/introuvable (%s,%s)' % (f, pid))
                       res.append((go_name_of_transform(pid), pid))
                   return res
-
               mb_route = mono(by_name['DefaultRoute'][0])
               mb_special = mono(by_name['route_section_group_default_special'][0])
               chunk_t = transform(by_name['routeChunk_default_bonus_short'][0])
-
               # --- 1) DefaultRoute ---
               try:
                   new_raw, groups, old_dist = patch_default_route(mb_route.get_raw_data(), mb_special.path_id, DIST)
@@ -270,7 +266,6 @@ jobs:
                   die(str(e))
               print('DefaultRoute : %d groupes -> [special], distance %d -> %d' % (len(groups), old_dist, DIST))
               mb_route.set_raw_data(new_raw)
-
               # --- 2) groupe special : que bonus_short ---
               try:
                   new_raw, secs = patch_group(mb_special.get_raw_data(), b'routeSection_default_bonus_short')
@@ -278,11 +273,9 @@ jobs:
                   die(str(e))
               print('groupe special : %s -> [routeSection_default_bonus_short]' % secs)
               mb_special.set_raw_data(new_raw)
-
               # --- 3) chunk bonus_short : arbre ---
               def tobj(pid):
                   return objs[pid]
-
               def keep_children(parent_pid, keep_names, label):
                   o = tobj(parent_pid)
                   raw = o.get_raw_data()
@@ -298,13 +291,11 @@ jobs:
                       c = tobj(pid)
                       c.set_raw_data(set_father_null(c.get_raw_data()))
                   return keep
-
               def child_pid(parent_pid, name, label):
                   c = [pid for nm, pid in kids_named(tobj(parent_pid)) if nm == name]
                   if len(c) != 1:
                       die('%s : "%s" trouve %d fois' % (label, name, len(c)))
                   return c[0]
-
               print('chunk routeChunk_default_bonus_short')
               random_t = child_pid(chunk_t.path_id, 'random', 'chunk')
               ground_run_t = child_pid(random_t, 'ground_run', 'random')
@@ -313,7 +304,6 @@ jobs:
                   die('ground_run : "ground" trouve %d fois (1 attendu)' % len(grounds))
               keep_children(grounds[0], {'2'}, 'ground')
               keep_children(random_t, {'ground_run'}, 'random')
-
               # --- sauvegarde ---
               if in_bundle:
                   try:
@@ -330,7 +320,6 @@ jobs:
                   die('taille du resultat anormale')
               out_path = os.path.join('tm', 'result.bin')
               open(out_path, 'wb').write(data)
-
               # --- relecture de controle ---
               env2 = UnityPy.load(out_path)
               af2 = pick(env2)
@@ -347,20 +336,42 @@ jobs:
               g = [pid for nm, pid in kids_named(objs[child_pid(rt, 'ground_run', 'controle')]) if nm == 'ground']
               assert [nm for nm, _ in kids_named(objs[g[0]])] == ['2'], 'ground'
               print('controle : relecture OK (%d objets, arbre et routes conformes)' % len(objs))
-
-              with zipfile.ZipFile('game_mod.ipa', 'w') as zo:
+              # --- reecriture du zip ---
+              sig = re.compile(r'META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$', re.I)
+              with zipfile.ZipFile('out.zip', 'w') as zo:
                   for item in z.infolist():
-                      zo.writestr(item, data if item.filename == member else z.read(item), compress_type=zipfile.ZIP_DEFLATED)
+                      if kind == 'apk' and sig.match(item.filename):
+                          continue                              # ancienne signature : retiree, on resigne apres
+                      ct = zipfile.ZIP_DEFLATED if kind == 'ipa' else item.compress_type
+                      zo.writestr(item, data if item.filename == member else z.read(item), compress_type=ct)
               z.close()
-              os.replace('game_mod.ipa', 'game.ipa')
-              print('game.ipa mis a jour : route modifiee (bonus_short uniquement, distance %d).' % DIST)
-
-
+              os.replace('out.zip', 'game_out.' + kind)
+              open('kind.txt', 'w').write(kind)
+              print('game_out.%s ecrit : route modifiee (bonus_short uniquement, distance %d).' % (kind, DIST))
           if __name__ == '__main__':
               main()
           PYEOF
           python3 apply_route_mod.py
+      - name: Signer (APK) / finaliser (IPA)
+        run: |
+          KIND=$(cat kind.txt)
+          if [ "$KIND" = "ipa" ]; then
+            cp game_out.ipa game-modded.ipa
+            echo "IPA pret (non signe : Sideloadly / AltStore / TrollStore le signent a l'installation)."
+          else
+            SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
+            echo "build-tools : $BT"
+            "$BT/zipalign" -f -p 4 game_out.apk aligned.apk
+            keytool -genkeypair -keystore ks.jks -storepass android -keypass android -alias mod \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Mod,O=Mod,C=FR"
+            "$BT/apksigner" sign --ks ks.jks --ks-pass pass:android --key-pass pass:android \
+              --ks-key-alias mod --out game-modded.apk aligned.apk
+            "$BT/apksigner" verify --verbose game-modded.apk
+            echo "APK signe (nouvelle cle a chaque lancement : desinstalle l'ancienne version avant d'installer)."
+          fi
+          ls -la game-modded.*
       - uses: actions/upload-artifact@v5
         with:
           name: game-modded
-          path: game.ipa
+          path: game-modded.*
